@@ -385,7 +385,13 @@ async fn create_mission(
     {
         let s = st.store.lock().unwrap();
         let since = now_ms() - 24 * 3600 * 1000;
-        if s.committed_spend(since).unwrap_or(0.0) >= st.global_cap {
+        let committed = s.committed_spend(since).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("store error reading committed spend: {e}"),
+            )
+        })?;
+        if committed >= st.global_cap {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 "global daily cost cap reached".into(),
@@ -393,7 +399,12 @@ async fn create_mission(
         }
         let mut row = row_from_spec(&spec, &runner_mode);
         row.swarm_id = None;
-        s.upsert_unit(&row, now_ms()).ok();
+        s.upsert_unit(&row, now_ms()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("store error recording mission reservation: {e}"),
+            )
+        })?;
     }
     if spawn_driver_for(&st, spec, &runner_mode, &unit_id).is_err() {
         return Err((StatusCode::CONFLICT, "unit already exists".into()));
@@ -525,12 +536,23 @@ fn spawn_forwarder(
                 Event::OracleProposed { hash, .. } => oracle_hash = Some(hash.clone()),
                 _ => {}
             }
-            let json = serde_json::to_string(&env).unwrap_or_default();
+            let json = match serde_json::to_string(&env) {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("fleetd: failed to serialize event for {unit_id}: {e}");
+                    continue;
+                }
+            };
             let ts = now_ms();
             {
                 let s = store.lock().unwrap();
-                let _ = s.append_event(&unit_id, env.seq, ts, &json);
-                let _ = s.update_unit(
+                if let Err(e) = s.append_event(&unit_id, env.seq, ts, &json) {
+                    eprintln!(
+                        "fleetd: append_event failed for {unit_id} seq {}: {e}",
+                        env.seq
+                    );
+                }
+                if let Err(e) = s.update_unit(
                     &unit_id,
                     &cur_phase,
                     cur_cost,
@@ -538,7 +560,12 @@ fn spawn_forwarder(
                     terminal_reason.as_deref(),
                     oracle_hash.as_deref(),
                     ts,
-                );
+                ) {
+                    eprintln!(
+                        "fleetd: update_unit failed for {unit_id} seq {}: {e}",
+                        env.seq
+                    );
+                }
             }
             let _ = bcast.send(env);
         }
@@ -567,9 +594,14 @@ fn summary(r: &UnitRow) -> UnitSummary {
     }
 }
 
-async fn list_units(State(st): State<AppState>) -> Json<Vec<UnitSummary>> {
-    let rows = st.store.lock().unwrap().list_units().unwrap_or_default();
-    Json(rows.iter().map(summary).collect())
+async fn list_units(State(st): State<AppState>) -> Result<Json<Vec<UnitSummary>>, StatusCode> {
+    let rows = st
+        .store
+        .lock()
+        .unwrap()
+        .list_units()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows.iter().map(summary).collect()))
 }
 
 #[derive(Serialize)]
@@ -588,12 +620,11 @@ async fn get_unit(
     let s = st.store.lock().unwrap();
     let row = s
         .get_unit(&id)
-        .ok()
-        .flatten()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let events = s
         .events_since(&id, 0)
-        .unwrap_or_default()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .iter()
         .filter_map(|j| serde_json::from_str(j).ok())
         .collect();
@@ -616,17 +647,17 @@ async fn get_events(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<SinceQuery>,
-) -> Json<Vec<serde_json::Value>> {
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
     let events = st
         .store
         .lock()
         .unwrap()
         .events_since(&id, q.since)
-        .unwrap_or_default()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .iter()
         .filter_map(|j| serde_json::from_str(j).ok())
         .collect();
-    Json(events)
+    Ok(Json(events))
 }
 
 async fn post_command(
@@ -1048,7 +1079,12 @@ async fn create_swarm(
             min_review_rounds: req.min_review_rounds.max(1),
             terminal_reason: None,
         };
-        s.upsert_swarm(&row, now_ms()).ok();
+        s.upsert_swarm(&row, now_ms()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("store error recording swarm: {e}"),
+            )
+        })?;
         row
     };
 
@@ -1099,9 +1135,14 @@ struct SwarmSummary {
     doc_path: String,
 }
 
-async fn list_swarms(State(st): State<AppState>) -> Json<Vec<SwarmSummary>> {
-    let rows = st.store.lock().unwrap().list_swarms().unwrap_or_default();
-    Json(
+async fn list_swarms(State(st): State<AppState>) -> Result<Json<Vec<SwarmSummary>>, StatusCode> {
+    let rows = st
+        .store
+        .lock()
+        .unwrap()
+        .list_swarms()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
         rows.into_iter()
             .map(|r| SwarmSummary {
                 swarm_id: r.swarm_id,
@@ -1112,7 +1153,7 @@ async fn list_swarms(State(st): State<AppState>) -> Json<Vec<SwarmSummary>> {
                 doc_path: r.doc_path,
             })
             .collect(),
-    )
+    ))
 }
 
 #[derive(Serialize)]
@@ -1142,11 +1183,14 @@ async fn get_swarm(
     let s = st.store.lock().unwrap();
     let sw = s
         .get_swarm(&id)
-        .ok()
-        .flatten()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let lanes = s.lanes_for_swarm(&id).unwrap_or_default();
-    let (total, terminal, awaiting) = s.swarm_rollup(&id).unwrap_or((0, 0, 0));
+    let lanes = s
+        .lanes_for_swarm(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (total, terminal, awaiting) = s
+        .swarm_rollup(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Computed status: running→done only when every child unit is terminal.
     let status = if sw.status == "running" && total > 0 && terminal == total {
         "done".to_string()
@@ -2424,5 +2468,77 @@ mod tests {
                 .is_none(),
             "an unlisted origin must not be granted access",
         );
+    }
+
+    #[tokio::test]
+    async fn create_mission_returns_500_when_upsert_unit_fails() {
+        let st = AppState::default();
+        // Force INSERT INTO units to fail so upsert_unit returns Err (#74).
+        st.store
+            .lock()
+            .unwrap()
+            .exec_raw(
+                "CREATE TRIGGER fail_unit_insert BEFORE INSERT ON units \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        let app = router(st.clone());
+        let body = serde_json::json!({
+            "task": "must fail closed on db error",
+            "repo_url": "https://example.com/r.git",
+            "repo_slug": "o/r",
+            "base_branch": "main",
+            "test_cmd": "npm test",
+            "tier": "t1",
+            "usd_cap": 5.0,
+            "mode": "demo",
+        });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/missions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            st.units.lock().unwrap().is_empty(),
+            "driver must not spawn when mission reservation fails to persist"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_units_and_get_unit_return_500_on_store_error() {
+        let st = AppState::default();
+        st.store
+            .lock()
+            .unwrap()
+            .exec_raw("DROP TABLE units;")
+            .unwrap();
+        let res_list = router(st.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/units")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_list.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let res_get = router(st)
+            .oneshot(
+                Request::builder()
+                    .uri("/units/u1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_get.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

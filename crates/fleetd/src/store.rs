@@ -48,6 +48,7 @@ impl Store {
     }
 
     fn init(conn: Connection) -> rusqlite::Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
@@ -56,7 +57,8 @@ impl Store {
                base_branch TEXT, branch TEXT, test_cmd TEXT, usd_cap REAL, wall_clock_secs INTEGER,
                phase TEXT, cost REAL, last_seq INTEGER, oracle_frozen INTEGER, oracle_hash TEXT,
                created_ts INTEGER, updated_ts INTEGER, terminal_reason TEXT,
-               mode TEXT NOT NULL DEFAULT 'demo', min_review_rounds INTEGER NOT NULL DEFAULT 2);
+               mode TEXT NOT NULL DEFAULT 'demo', min_review_rounds INTEGER NOT NULL DEFAULT 2,
+               swarm_id TEXT);
              CREATE TABLE IF NOT EXISTS events(
                unit_id TEXT, seq INTEGER, ts INTEGER, json TEXT,
                PRIMARY KEY(unit_id, seq));
@@ -69,19 +71,26 @@ impl Store {
                swarm_id TEXT, idx INTEGER, title TEXT, task TEXT, rationale TEXT,
                decision TEXT, unit_id TEXT, PRIMARY KEY(swarm_id, idx));",
         )?;
-        // Migrate DBs created before these columns existed. Idempotent: on a fresh
-        // DB the columns already exist (from CREATE TABLE) and the ALTER is a no-op
-        // failure we ignore; on an old DB it adds them with the safe defaults.
+        // Migrate DBs created before these columns existed. Only ignore SQLite's
+        // "duplicate column name" error; propagate any real migration or I/O failure.
         for stmt in [
             "ALTER TABLE units ADD COLUMN mode TEXT NOT NULL DEFAULT 'demo'",
             "ALTER TABLE units ADD COLUMN min_review_rounds INTEGER NOT NULL DEFAULT 2",
             "ALTER TABLE units ADD COLUMN swarm_id TEXT",
-            "CREATE INDEX IF NOT EXISTS idx_units_swarm ON units(swarm_id)",
             "ALTER TABLE units ADD COLUMN oracle_hash TEXT",
         ] {
-            let _ = conn.execute(stmt, []);
+            run_idempotent_alter(&conn, stmt)?;
         }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_units_swarm ON units(swarm_id)",
+            [],
+        )?;
         Ok(Self { conn })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_raw(&self, sql: &str) -> rusqlite::Result<()> {
+        self.conn.execute_batch(sql)
     }
 
     /// Insert a new unit or update the mutable projection columns of an existing one.
@@ -480,6 +489,18 @@ impl Store {
     }
 }
 
+fn run_idempotent_alter(conn: &Connection, stmt: &str) -> rusqlite::Result<()> {
+    match conn.execute(stmt, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.to_ascii_lowercase().contains("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +821,50 @@ mod tests {
         assert_eq!(total, 4);
         assert_eq!(terminal, 2); // done + failed
         assert_eq!(awaiting, 1); // needs_human (halted would also count)
+    }
+
+    #[test]
+    fn init_sets_busy_timeout_and_propagates_real_alter_errors() {
+        let s = Store::open_memory().unwrap();
+        let timeout_ms: i64 = s
+            .conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert!(
+            timeout_ms >= 5000,
+            "expected >=5000ms busy_timeout, got {timeout_ms}"
+        );
+
+        // Duplicate column is ignored (idempotent migration).
+        run_idempotent_alter(&s.conn, "ALTER TABLE units ADD COLUMN swarm_id TEXT").unwrap();
+
+        // A real SQL failure (missing table / syntax error) must NOT be swallowed.
+        let err = run_idempotent_alter(&s.conn, "ALTER TABLE nonexistent ADD COLUMN x TEXT")
+            .expect_err("non-duplicate ALTER error must propagate");
+        assert!(!err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("duplicate column"));
+    }
+
+    #[test]
+    fn pre_existing_legacy_db_migrates_missing_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE units(
+               unit_id TEXT PRIMARY KEY, tier TEXT, task TEXT, repo_url TEXT, repo_slug TEXT,
+               base_branch TEXT, branch TEXT, test_cmd TEXT, usd_cap REAL, wall_clock_secs INTEGER,
+               phase TEXT, cost REAL, last_seq INTEGER, oracle_frozen INTEGER,
+               created_ts INTEGER, updated_ts INTEGER, terminal_reason TEXT);",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        let mut r = row("u-legacy");
+        r.swarm_id = Some("sw1".into());
+        r.oracle_hash = Some("abc123".into());
+        s.upsert_unit(&r, 1000).unwrap();
+        let got = s.get_unit("u-legacy").unwrap().unwrap();
+        assert_eq!(got.swarm_id.as_deref(), Some("sw1"));
+        assert_eq!(got.oracle_hash.as_deref(), Some("abc123"));
     }
 }
